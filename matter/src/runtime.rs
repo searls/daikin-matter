@@ -38,7 +38,7 @@ use rs_matter::{MATTER_PORT, Matter};
 
 use crate::bridge::{self, BridgeHandler, BridgedMatcher};
 use crate::mdns::run_mdns;
-use crate::{bridged_info, device, fan_control, humidity, onoff, power, thermostat};
+use crate::{bridged_info, device, fan_control, humidity, power};
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<PooledBuffers<32, IMBuffer>> = StaticCell::new();
@@ -179,7 +179,7 @@ pub(crate) fn run_matter(
                         let mut changed = Vec::new();
                         if old.is_none_or(|o| o.power != status.power || o.mode != status.mode) {
                             dev.on_off.dataver.changed();
-                            dm.notify_attr_changed(dev.ep_id, onoff::OnOffHandler::CLUSTER.id, 0);
+                            bridge::notify_on_off(dev.ep_id, &dm);
                             changed.push("OnOff");
                         }
                         if old.is_none_or(|o| {
@@ -190,11 +190,7 @@ pub(crate) fn run_matter(
                                     != status.sensors.outdoor_temperature
                         }) {
                             dev.therm.dataver.changed();
-                            dm.notify_attr_changed(
-                                dev.ep_id,
-                                thermostat::ThermostatHandler::CLUSTER.id,
-                                0,
-                            );
+                            bridge::notify_thermostat(dev.ep_id, &dm);
                             changed.push("Thermostat");
                         }
                         if old.is_none_or(|o| o.wind != status.wind || o.mode != status.mode) {
