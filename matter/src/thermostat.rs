@@ -103,6 +103,24 @@ fn validate_temp(temp: f32, constraints: &ValueConstraints) -> Result<f32, Error
     Ok(stepped.clamp(constraints.min, constraints.max))
 }
 
+fn apply_setpoint_delta(current: f32, amount: f32, constraints: Option<ValueConstraints>) -> f32 {
+    match constraints {
+        Some(constraints) => {
+            let step = constraints.step;
+            let delta = if amount > 0.0 {
+                amount.max(step)
+            } else if amount < 0.0 {
+                amount.min(-step)
+            } else {
+                0.0
+            };
+            let target = (current + delta).clamp(constraints.min, constraints.max);
+            ((target - constraints.min) / step).round() * step + constraints.min
+        }
+        None => current + amount,
+    }
+}
+
 fn setpoint_limit(
     constraints: Option<ValueConstraints>,
     fallback_celsius: f32,
@@ -372,11 +390,11 @@ impl thermostat::ClusterHandler for ThermostatHandler {
             SetpointRaiseLowerModeEnum::Cool | SetpointRaiseLowerModeEnum::Both
         ) {
             let current = status.temperature.cooling.get_f32().unwrap_or(26.0);
-            let new_temp = current + amount;
-            let new_temp = match ValueConstraints::from_item(&status.temperature.cooling) {
-                Some(c) => validate_temp(new_temp, &c)?,
-                None => new_temp,
-            };
+            let new_temp = apply_setpoint_delta(
+                current,
+                amount,
+                ValueConstraints::from_item(&status.temperature.cooling),
+            );
             TemperatureTarget::cooling(new_temp)
                 .apply_to_status(&mut status)
                 .map_err(set_err)?;
@@ -386,11 +404,11 @@ impl thermostat::ClusterHandler for ThermostatHandler {
             SetpointRaiseLowerModeEnum::Heat | SetpointRaiseLowerModeEnum::Both
         ) {
             let current = status.temperature.heating.get_f32().unwrap_or(20.0);
-            let new_temp = current + amount;
-            let new_temp = match ValueConstraints::from_item(&status.temperature.heating) {
-                Some(c) => validate_temp(new_temp, &c)?,
-                None => new_temp,
-            };
+            let new_temp = apply_setpoint_delta(
+                current,
+                amount,
+                ValueConstraints::from_item(&status.temperature.heating),
+            );
             TemperatureTarget::heating(new_temp)
                 .apply_to_status(&mut status)
                 .map_err(set_err)?;
@@ -526,5 +544,27 @@ mod tests {
         let one_degree = ValueConstraints::new(16.0, 30.0, 1.0);
         assert_eq!(validate_temp(20.4, &one_degree).unwrap(), 20.0);
         assert_eq!(validate_temp(20.5, &one_degree).unwrap(), 21.0);
+    }
+
+    #[test]
+    fn setpoint_raise_lower_moves_at_least_one_supported_step() {
+        let constraints = ValueConstraints::new(18.0, 32.0, 0.5);
+
+        assert_eq!(
+            apply_setpoint_delta(18.0, 0.1, Some(constraints.clone())),
+            18.5
+        );
+        assert_eq!(apply_setpoint_delta(18.5, -0.1, Some(constraints)), 18.0);
+    }
+
+    #[test]
+    fn setpoint_raise_lower_clamps_to_supported_range() {
+        let constraints = ValueConstraints::new(18.0, 32.0, 0.5);
+
+        assert_eq!(
+            apply_setpoint_delta(18.0, -0.1, Some(constraints.clone())),
+            18.0
+        );
+        assert_eq!(apply_setpoint_delta(32.0, 0.1, Some(constraints)), 32.0);
     }
 }
