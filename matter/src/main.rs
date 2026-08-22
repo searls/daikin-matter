@@ -4,6 +4,7 @@ extern crate log;
 mod bridge;
 mod bridged_info;
 mod device;
+mod fan_auto_switch;
 mod fan_control;
 mod humidity;
 mod identify;
@@ -57,6 +58,10 @@ struct Cli {
     /// File containing the Gen5 local API key for HTTPS adapters
     #[arg(long, env = "DAIKIN_LOCAL_API_KEY_FILE", value_name = "PATH")]
     local_api_key_file: Option<PathBuf>,
+
+    /// Expose a virtual switch per AC that forces fan speed to Auto while on
+    #[arg(long, env = "DAIKIN_FAN_AUTO_SWITCHES")]
+    fan_auto_switches: bool,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -181,7 +186,7 @@ fn main() -> anyhow::Result<()> {
 
     let thread = std::thread::Builder::new()
         .stack_size(1024 * 1024)
-        .spawn(move || runtime::run_matter(connections, rt_handle, data_dir))
+        .spawn(move || runtime::run_matter(connections, rt_handle, data_dir, cli.fan_auto_switches))
         .unwrap();
 
     thread.join().unwrap()
@@ -226,6 +231,7 @@ mod tests {
             "daikin-matter",
             "--local-api-key-file",
             "/var/lib/daikin-matter/local_api_key",
+            "--fan-auto-switches",
             "192.168.1.150",
             "192.168.1.151",
             "192.168.1.152",
@@ -238,5 +244,6 @@ mod tests {
             Some(Path::new("/var/lib/daikin-matter/local_api_key"))
         );
         assert_eq!(cli.ip_addrs.len(), 4);
+        assert!(cli.fan_auto_switches);
     }
 }

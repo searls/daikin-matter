@@ -10,6 +10,7 @@ use crate::device::Device;
 pub(crate) struct BridgedInfo {
     pub(crate) dataver: Dataver,
     device_name: &'static str,
+    product_name: &'static str,
     unique_id: &'static str,
     firmware_version: &'static str,
     device: Device,
@@ -34,14 +35,48 @@ impl BridgedInfo {
         .with_cmds(with!());
 
     pub(crate) fn new(dataver: Dataver, info: &DaikinInfo, device: Device) -> Self {
+        Self::new_with_names(
+            dataver,
+            info,
+            device,
+            info.name.clone(),
+            "Air Conditioner".to_string(),
+            info.mac.clone(),
+        )
+    }
+
+    pub(crate) fn new_fan_auto_switch(dataver: Dataver, info: &DaikinInfo, device: Device) -> Self {
+        Self::new_with_names(
+            dataver,
+            info,
+            device,
+            format!("{} Fan Auto", info.name),
+            "Fan Auto Switch".to_string(),
+            fan_auto_switch_unique_id(info),
+        )
+    }
+
+    fn new_with_names(
+        dataver: Dataver,
+        info: &DaikinInfo,
+        device: Device,
+        device_name: String,
+        product_name: String,
+        unique_id: String,
+    ) -> Self {
         Self {
             dataver,
-            device_name: Box::leak(info.name.clone().into_boxed_str()),
-            unique_id: Box::leak(info.mac.clone().into_boxed_str()),
+            device_name: Box::leak(device_name.into_boxed_str()),
+            product_name: Box::leak(product_name.into_boxed_str()),
+            unique_id: Box::leak(unique_id.into_boxed_str()),
             firmware_version: Box::leak(info.version.clone().into_boxed_str()),
             device,
         }
     }
+}
+
+fn fan_auto_switch_unique_id(info: &DaikinInfo) -> String {
+    format!("{}-fan-auto-v3", info.mac)
 }
 
 impl bridged_device_basic_information::ClusterHandler for BridgedInfo {
@@ -75,7 +110,7 @@ impl bridged_device_basic_information::ClusterHandler for BridgedInfo {
         _ctx: impl ReadContext,
         builder: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        builder.set("Air Conditioner")
+        builder.set(self.product_name)
     }
 
     fn serial_number<P: TLVBuilderParent>(
@@ -124,5 +159,33 @@ impl bridged_device_basic_information::ClusterHandler for BridgedInfo {
         _req: bridged_device_basic_information::KeepActiveRequest<'_>,
     ) -> Result<(), Error> {
         Err(ErrorCode::InvalidCommand.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(mac: &str) -> DaikinInfo {
+        DaikinInfo {
+            name: "AC".to_string(),
+            mac: mac.to_string(),
+            version: "1.0.0".to_string(),
+            edid: 123,
+            en_ipower: false,
+            adp_kind: None,
+            api_ver: None,
+            rssi: None,
+            ssid: None,
+            security_type: None,
+        }
+    }
+
+    #[test]
+    fn fan_auto_switch_unique_id_is_versioned_to_break_home_light_cache() {
+        assert_eq!(
+            fan_auto_switch_unique_id(&info("80999B0885EF")),
+            "80999B0885EF-fan-auto-v3"
+        );
     }
 }

@@ -137,6 +137,10 @@ impl<H: HttpClient> Daikin<H> {
         }
     }
 
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// Get the current device status.
     pub async fn get_status(&self) -> anyhow::Result<DaikinStatus> {
         if let Some(status) = self.cache.read().await.get() {

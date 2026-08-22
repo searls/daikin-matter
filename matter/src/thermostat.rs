@@ -61,10 +61,25 @@ impl ThermostatHandler {
         })
     }
 
-    fn update(&self, status: DaikinStatus) -> Result<(), Error> {
-        self.device.update(status).map_err(|e| {
-            warn!("Failed to update: {e}");
-            Error::from(ErrorCode::Busy)
+    /// Run a device write under the command log, so every state-changing
+    /// thermostat operation is traceable at `info` level.
+    fn run_write(
+        &self,
+        action: &str,
+        mutate: impl FnOnce(&mut DaikinStatus) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.device.run_command(action, |command| {
+            let mut status = command.get_status().map_err(|e| {
+                warn!("Failed to get status: {e}");
+                Error::from(ErrorCode::Busy)
+            })?;
+            mutate(&mut status)?;
+            command.update(status).map_err(|e| {
+                warn!("Failed to update: {e}");
+                Error::from(ErrorCode::Busy)
+            })?;
+            self.dataver.changed();
+            Ok(())
         })
     }
 }
@@ -101,6 +116,57 @@ fn validate_temp(temp: f32, constraints: &ValueConstraints) -> Result<f32, Error
     let stepped =
         ((temp - constraints.min) / constraints.step).round() * constraints.step + constraints.min;
     Ok(stepped.clamp(constraints.min, constraints.max))
+}
+
+fn apply_setpoint_delta(current: f32, amount: f32, constraints: Option<ValueConstraints>) -> f32 {
+    match constraints {
+        Some(constraints) => {
+            let step = constraints.step;
+            let delta = if amount > 0.0 {
+                amount.max(step)
+            } else if amount < 0.0 {
+                amount.min(-step)
+            } else {
+                0.0
+            };
+            let target = (current + delta).clamp(constraints.min, constraints.max);
+            ((target - constraints.min) / step).round() * step + constraints.min
+        }
+        None => current + amount,
+    }
+}
+
+/// Short, stable action name used in the command log for a SystemMode write.
+fn system_mode_action(value: thermostat::SystemModeEnum) -> &'static str {
+    match value {
+        thermostat::SystemModeEnum::Off => "system_mode_off",
+        thermostat::SystemModeEnum::Auto => "system_mode_auto",
+        thermostat::SystemModeEnum::Cool => "system_mode_cool",
+        thermostat::SystemModeEnum::Heat => "system_mode_heat",
+        thermostat::SystemModeEnum::FanOnly => "system_mode_fan_only",
+        thermostat::SystemModeEnum::Dry => "system_mode_dry",
+        _ => "system_mode_unsupported",
+    }
+}
+
+/// Build the state transition for a SystemMode write.
+///
+/// SystemMode selects the operating mode; it does not control power. For the
+/// Room Air Conditioner device type, power belongs to the OnOff cluster, so a
+/// mode write must leave the current power state alone. Only `Off` powers the
+/// unit down.
+fn transition_for_system_mode(
+    value: thermostat::SystemModeEnum,
+) -> Result<StateTransition, Error> {
+    Ok(match value {
+        thermostat::SystemModeEnum::Off => StateTransition::new().turn_off(),
+        thermostat::SystemModeEnum::Auto => StateTransition::new().mode(Mode::Auto),
+        thermostat::SystemModeEnum::Cool => StateTransition::new().mode(Mode::Cooling),
+        thermostat::SystemModeEnum::Heat => StateTransition::new().mode(Mode::Heating),
+        thermostat::SystemModeEnum::FanOnly => StateTransition::new().mode(Mode::Fan),
+        thermostat::SystemModeEnum::Dry => StateTransition::new().mode(Mode::Dehumidify),
+        _ => return Err(ErrorCode::ConstraintError.into()),
+    })
 }
 
 fn setpoint_limit(
@@ -150,30 +216,20 @@ impl thermostat::ClusterHandler for ThermostatHandler {
         _ctx: impl WriteContext,
         value: thermostat::SystemModeEnum,
     ) -> Result<(), Error> {
-        let mut status = self.get_status()?;
-        let transition = match value {
-            thermostat::SystemModeEnum::Off => StateTransition::new().turn_off(),
-            thermostat::SystemModeEnum::Auto => StateTransition::new().turn_on().mode(Mode::Auto),
-            thermostat::SystemModeEnum::Cool => {
-                StateTransition::new().turn_on().mode(Mode::Cooling)
+        let transition = transition_for_system_mode(value)?;
+        self.run_write(system_mode_action(value), |status| {
+            let power_before = PowerState::from_status(status);
+            transition.apply_to_status(status).map_err(|e| {
+                warn!("State transition failed: {e}");
+                Error::from(ErrorCode::InvalidState)
+            })?;
+            if value != thermostat::SystemModeEnum::Off && power_before == Some(PowerState::Off) {
+                info!(
+                    "system_mode {value:?} written while powered off; setting mode only, leaving power off"
+                );
             }
-            thermostat::SystemModeEnum::Heat => {
-                StateTransition::new().turn_on().mode(Mode::Heating)
-            }
-            thermostat::SystemModeEnum::FanOnly => StateTransition::new().turn_on().mode(Mode::Fan),
-            thermostat::SystemModeEnum::Dry => {
-                StateTransition::new().turn_on().mode(Mode::Dehumidify)
-            }
-            _ => return Err(ErrorCode::ConstraintError.into()),
-        };
-        transition.apply_to_status(&mut status).map_err(|e| {
-            warn!("State transition failed: {e}");
-            Error::from(ErrorCode::InvalidState)
-        })?;
-        debug!("Thermostat: system_mode → {:?}", value);
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+            Ok(())
+        })
     }
 
     fn occupied_cooling_setpoint(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
@@ -189,19 +245,18 @@ impl thermostat::ClusterHandler for ThermostatHandler {
         _ctx: impl WriteContext,
         value: i16,
     ) -> Result<(), Error> {
-        let mut status = self.get_status()?;
-        let temp = temp_from_matter(value);
-        let temp = match ValueConstraints::from_item(&status.temperature.cooling) {
-            Some(c) => validate_temp(temp, &c)?,
-            None => temp,
-        };
-        TemperatureTarget::cooling(temp)
-            .apply_to_status(&mut status)
-            .map_err(set_err)?;
-        debug!("Thermostat: cooling setpoint → {temp}°C");
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("cooling_setpoint", |status| {
+            let temp = temp_from_matter(value);
+            let temp = match ValueConstraints::from_item(&status.temperature.cooling) {
+                Some(c) => validate_temp(temp, &c)?,
+                None => temp,
+            };
+            TemperatureTarget::cooling(temp)
+                .apply_to_status(status)
+                .map_err(set_err)?;
+            debug!("Thermostat: cooling setpoint → {temp}°C");
+            Ok(())
+        })
     }
 
     fn occupied_heating_setpoint(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
@@ -217,19 +272,18 @@ impl thermostat::ClusterHandler for ThermostatHandler {
         _ctx: impl WriteContext,
         value: i16,
     ) -> Result<(), Error> {
-        let mut status = self.get_status()?;
-        let temp = temp_from_matter(value);
-        let temp = match ValueConstraints::from_item(&status.temperature.heating) {
-            Some(c) => validate_temp(temp, &c)?,
-            None => temp,
-        };
-        TemperatureTarget::heating(temp)
-            .apply_to_status(&mut status)
-            .map_err(set_err)?;
-        debug!("Thermostat: heating setpoint → {temp}°C");
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("heating_setpoint", |status| {
+            let temp = temp_from_matter(value);
+            let temp = match ValueConstraints::from_item(&status.temperature.heating) {
+                Some(c) => validate_temp(temp, &c)?,
+                None => temp,
+            };
+            TemperatureTarget::heating(temp)
+                .apply_to_status(status)
+                .map_err(set_err)?;
+            debug!("Thermostat: heating setpoint → {temp}°C");
+            Ok(())
+        })
     }
 
     fn abs_min_heat_setpoint_limit(&self, _ctx: impl ReadContext) -> Result<i16, Error> {
@@ -364,45 +418,43 @@ impl thermostat::ClusterHandler for ThermostatHandler {
     ) -> Result<(), Error> {
         let mode = req.mode()?;
         let amount = req.amount()? as f32 * 0.1;
-        let mut status = self.get_status()?;
 
         use thermostat::SetpointRaiseLowerModeEnum;
-        if matches!(
-            mode,
-            SetpointRaiseLowerModeEnum::Cool | SetpointRaiseLowerModeEnum::Both
-        ) {
-            let current = status.temperature.cooling.get_f32().unwrap_or(26.0);
-            let new_temp = current + amount;
-            let new_temp = match ValueConstraints::from_item(&status.temperature.cooling) {
-                Some(c) => validate_temp(new_temp, &c)?,
-                None => new_temp,
-            };
-            TemperatureTarget::cooling(new_temp)
-                .apply_to_status(&mut status)
-                .map_err(set_err)?;
-        }
-        if matches!(
-            mode,
-            SetpointRaiseLowerModeEnum::Heat | SetpointRaiseLowerModeEnum::Both
-        ) {
-            let current = status.temperature.heating.get_f32().unwrap_or(20.0);
-            let new_temp = current + amount;
-            let new_temp = match ValueConstraints::from_item(&status.temperature.heating) {
-                Some(c) => validate_temp(new_temp, &c)?,
-                None => new_temp,
-            };
-            TemperatureTarget::heating(new_temp)
-                .apply_to_status(&mut status)
-                .map_err(set_err)?;
-        }
-
-        debug!(
-            "Thermostat: setpoint_raise_lower mode={:?} amount={amount}°C",
-            mode
-        );
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("setpoint_raise_lower", |status| {
+            if matches!(
+                mode,
+                SetpointRaiseLowerModeEnum::Cool | SetpointRaiseLowerModeEnum::Both
+            ) {
+                let current = status.temperature.cooling.get_f32().unwrap_or(26.0);
+                let new_temp = apply_setpoint_delta(
+                    current,
+                    amount,
+                    ValueConstraints::from_item(&status.temperature.cooling),
+                );
+                TemperatureTarget::cooling(new_temp)
+                    .apply_to_status(status)
+                    .map_err(set_err)?;
+            }
+            if matches!(
+                mode,
+                SetpointRaiseLowerModeEnum::Heat | SetpointRaiseLowerModeEnum::Both
+            ) {
+                let current = status.temperature.heating.get_f32().unwrap_or(20.0);
+                let new_temp = apply_setpoint_delta(
+                    current,
+                    amount,
+                    ValueConstraints::from_item(&status.temperature.heating),
+                );
+                TemperatureTarget::heating(new_temp)
+                    .apply_to_status(status)
+                    .map_err(set_err)?;
+            }
+            debug!(
+                "Thermostat: setpoint_raise_lower mode={:?} amount={amount}°C",
+                mode
+            );
+            Ok(())
+        })
     }
 
     fn handle_set_weekly_schedule(
@@ -526,5 +578,78 @@ mod tests {
         let one_degree = ValueConstraints::new(16.0, 30.0, 1.0);
         assert_eq!(validate_temp(20.4, &one_degree).unwrap(), 20.0);
         assert_eq!(validate_temp(20.5, &one_degree).unwrap(), 21.0);
+    }
+
+    #[test]
+    fn setpoint_raise_lower_moves_at_least_one_supported_step() {
+        let constraints = ValueConstraints::new(18.0, 32.0, 0.5);
+
+        assert_eq!(
+            apply_setpoint_delta(18.0, 0.1, Some(constraints.clone())),
+            18.5
+        );
+        assert_eq!(apply_setpoint_delta(18.5, -0.1, Some(constraints)), 18.0);
+    }
+
+    #[test]
+    fn system_mode_write_selects_mode_without_powering_on() {
+        let off_in_cooling = dsiot::DeviceState::new(PowerState::Off, Mode::Cooling);
+
+        let result = transition_for_system_mode(thermostat::SystemModeEnum::Heat)
+            .unwrap()
+            .apply(&off_in_cooling)
+            .unwrap();
+
+        assert_eq!(result.power, PowerState::Off);
+        assert_eq!(result.mode, Mode::Heating);
+    }
+
+    #[test]
+    fn system_mode_write_leaves_a_running_unit_running() {
+        let on_in_cooling = dsiot::DeviceState::new(PowerState::On, Mode::Cooling);
+
+        let result = transition_for_system_mode(thermostat::SystemModeEnum::Heat)
+            .unwrap()
+            .apply(&on_in_cooling)
+            .unwrap();
+
+        assert_eq!(result.power, PowerState::On);
+        assert_eq!(result.mode, Mode::Heating);
+    }
+
+    #[test]
+    fn system_mode_off_powers_the_unit_down_and_keeps_its_mode() {
+        let on_in_cooling = dsiot::DeviceState::new(PowerState::On, Mode::Cooling);
+
+        let result = transition_for_system_mode(thermostat::SystemModeEnum::Off)
+            .unwrap()
+            .apply(&on_in_cooling)
+            .unwrap();
+
+        assert_eq!(result.power, PowerState::Off);
+        assert_eq!(result.mode, Mode::Cooling);
+    }
+
+    #[test]
+    fn system_mode_actions_are_named_for_the_command_log() {
+        assert_eq!(
+            system_mode_action(thermostat::SystemModeEnum::Cool),
+            "system_mode_cool"
+        );
+        assert_eq!(
+            system_mode_action(thermostat::SystemModeEnum::Off),
+            "system_mode_off"
+        );
+    }
+
+    #[test]
+    fn setpoint_raise_lower_clamps_to_supported_range() {
+        let constraints = ValueConstraints::new(18.0, 32.0, 0.5);
+
+        assert_eq!(
+            apply_setpoint_delta(18.0, -0.1, Some(constraints.clone())),
+            18.0
+        );
+        assert_eq!(apply_setpoint_delta(32.0, 0.1, Some(constraints)), 32.0);
     }
 }

@@ -38,12 +38,13 @@ use rs_matter::{MATTER_PORT, Matter};
 
 use crate::bridge::{self, BridgeHandler, BridgedMatcher};
 use crate::mdns::run_mdns;
-use crate::{bridged_info, device, fan_control, humidity, onoff, power, thermostat};
+use crate::{bridged_info, device, fan_auto_switch, fan_control, humidity, power};
 
 static MATTER: StaticCell<Matter> = StaticCell::new();
 static BUFFERS: StaticCell<PooledBuffers<32, IMBuffer>> = StaticCell::new();
 static SUBSCRIPTIONS: StaticCell<Subscriptions> = StaticCell::new();
 static KV_BUF: StaticCell<[u8; 4096]> = StaticCell::new();
+const FAN_AUTO_SWITCH_ENDPOINT_BASE: u16 = 31_000;
 
 const COMM_DATA: rs_matter::BasicCommData = rs_matter::BasicCommData {
     password: CryptoSensitive::new_from_ref(CryptoSensitiveRef::new(&20230420_u32.to_le_bytes())),
@@ -65,6 +66,39 @@ const BRIDGE_DEV_DET: BasicInfoConfig<'static> = BasicInfoConfig {
     product_url: env!("CARGO_PKG_REPOSITORY"),
     ..BasicInfoConfig::new()
 };
+
+fn sanitize_state_key(value: &str) -> String {
+    let key: String = value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if key.is_empty() {
+        "unknown".to_string()
+    } else {
+        key
+    }
+}
+
+fn fan_auto_switch_state_path(data_dir: &std::path::Path, info: &DaikinInfo) -> PathBuf {
+    data_dir
+        .join("fan-auto-switches")
+        .join(format!("{}.state", sanitize_state_key(&info.mac)))
+}
+
+fn next_available_endpoint_id(used: &[u16], preferred: u16) -> anyhow::Result<u16> {
+    let start = preferred.max(2);
+    let mut candidate = start;
+    loop {
+        if !used.contains(&candidate) {
+            return Ok(candidate);
+        }
+        candidate = candidate.checked_add(1).filter(|id| *id >= 2).unwrap_or(2);
+        if candidate == start {
+            anyhow::bail!("no Matter endpoint IDs available for fan auto switches");
+        }
+    }
+}
 
 fn dm_handler<'a>(
     mut rand: impl rand::RngCore,
@@ -90,7 +124,11 @@ pub(crate) fn run_matter(
     connections: Vec<(Daikin<ReqwestClient>, DaikinInfo)>,
     rt_handle: tokio::runtime::Handle,
     data_dir: PathBuf,
+    fan_auto_switches: bool,
 ) -> anyhow::Result<()> {
+    let mut connections = connections;
+    connections.sort_by_key(|(_, info)| (info.edid & 0xFFFF) as u16);
+
     let matter = MATTER.uninit().init_with(Matter::init(
         &BRIDGE_DEV_DET,
         COMM_DATA,
@@ -99,6 +137,7 @@ pub(crate) fn run_matter(
     ));
 
     let kv_buf = KV_BUF.uninit().init_zeroed().as_mut_slice();
+    let fan_auto_switch_data_dir = data_dir.clone();
     let mut kv = DirKvBlobStore::new(data_dir);
     futures_lite::future::block_on(matter.load_persist(&mut kv, kv_buf))?;
 
@@ -109,30 +148,59 @@ pub(crate) fn run_matter(
     let mut rand = crypto.rand()?;
 
     let mut devices = Vec::with_capacity(connections.len());
-    for (dk, info) in connections {
-        let ep_id = (info.edid & 0xFFFF) as u16;
+    let mut used_ep_ids: Vec<u16> = connections
+        .iter()
+        .map(|(_, info)| (info.edid & 0xFFFF) as u16)
+        .collect();
+    for ep_id in &used_ep_ids {
         assert!(
-            ep_id >= 2,
+            *ep_id >= 2,
             "edid-derived endpoint ID {ep_id} conflicts with root/aggregator"
         );
-        let device = device::Device::new(dk, rt_handle.clone());
+    }
+    let mut next_auto_switch_ep_id = FAN_AUTO_SWITCH_ENDPOINT_BASE;
+    for (dk, info) in connections {
+        let ep_id = (info.edid & 0xFFFF) as u16;
+        let fan_auto_switch_ep_id = if fan_auto_switches {
+            let ep_id = next_available_endpoint_id(&used_ep_ids, next_auto_switch_ep_id)?;
+            used_ep_ids.push(ep_id);
+            next_auto_switch_ep_id = ep_id.checked_add(1).unwrap_or(2);
+            Some(ep_id)
+        } else {
+            None
+        };
+        let fan_auto_switch_state_path =
+            fan_auto_switches.then(|| fan_auto_switch_state_path(&fan_auto_switch_data_dir, &info));
+        let device = device::Device::new(dk, rt_handle.clone(), info.name.clone(), ep_id);
         let bridged_info =
             bridged_info::BridgedInfo::new(Dataver::new_rand(&mut rand), &info, device.clone());
         info!(
             "Bridged endpoint {ep_id}: {} (power: {})",
             info.name, info.en_ipower
         );
+        if let Some(switch_ep_id) = fan_auto_switch_ep_id {
+            info!(
+                "Fan auto switch endpoint {switch_ep_id}: {} Fan Auto",
+                info.name
+            );
+        }
         devices.push(bridge::BridgedDevice::new(
             ep_id,
             &mut rand,
             bridged_info,
             device,
             info,
+            fan_auto_switch_ep_id,
+            fan_auto_switch_state_path,
         ));
     }
-    let ep_devs: Vec<(u16, bool)> = devices
+    let ep_devs: Vec<bridge::EndpointConfig> = devices
         .iter()
-        .map(|d| (d.ep_id, d.power.is_some()))
+        .map(|d| bridge::EndpointConfig {
+            ep_id: d.ep_id,
+            has_power: d.power.is_some(),
+            fan_auto_switch_ep_id: d.fan_auto_switch.as_ref().map(|s| s.ep_id),
+        })
         .collect();
     let bridge_handler = BridgeHandler { devices };
     let node = bridge::build_node(&ep_devs);
@@ -175,11 +243,31 @@ pub(crate) fn run_matter(
                 let reachable_before = was_reachable.get(&dev.ep_id).copied().unwrap_or(true);
                 match dev.device.get_status() {
                     Ok(status) => {
+                        let mut status = status;
+                        if let Some(switch) = &dev.fan_auto_switch
+                            && let Ok(true) = switch.on_off.enforce_if_enabled(&mut status)
+                        {
+                            dm.notify_attr_changed(
+                                switch.ep_id,
+                                fan_auto_switch::FanAutoSwitchHandler::ON_OFF_CLUSTER.id,
+                                0,
+                            );
+                            dm.notify_attr_changed(
+                                switch.ep_id,
+                                fan_auto_switch::FanAutoSwitchHandler::FAN_CONTROL_CLUSTER.id,
+                                0,
+                            );
+                            dm.notify_attr_changed(
+                                dev.ep_id,
+                                fan_control::FanControlHandler::CLUSTER.id,
+                                0,
+                            );
+                        }
                         let old = prev.get(&dev.ep_id);
                         let mut changed = Vec::new();
                         if old.is_none_or(|o| o.power != status.power || o.mode != status.mode) {
                             dev.on_off.dataver.changed();
-                            dm.notify_attr_changed(dev.ep_id, onoff::OnOffHandler::CLUSTER.id, 0);
+                            bridge::notify_on_off(dev.ep_id, &dm);
                             changed.push("OnOff");
                         }
                         if old.is_none_or(|o| {
@@ -190,11 +278,7 @@ pub(crate) fn run_matter(
                                     != status.sensors.outdoor_temperature
                         }) {
                             dev.therm.dataver.changed();
-                            dm.notify_attr_changed(
-                                dev.ep_id,
-                                thermostat::ThermostatHandler::CLUSTER.id,
-                                0,
-                            );
+                            bridge::notify_thermostat(dev.ep_id, &dm);
                             changed.push("Thermostat");
                         }
                         if old.is_none_or(|o| o.wind != status.wind || o.mode != status.mode) {

@@ -4,7 +4,7 @@ use rs_matter::dm::{Cluster, Dataver, InvokeContext, ReadContext};
 use rs_matter::error::{Error, ErrorCode};
 use rs_matter::with;
 
-use crate::device::Device;
+use crate::device::{Device, DeviceCommand};
 
 pub struct OnOffHandler {
     pub(crate) dataver: Dataver,
@@ -24,8 +24,17 @@ impl OnOffHandler {
         Self { dataver, device }
     }
 
-    fn set_power(&self, power: PowerState) -> Result<(), Error> {
-        let mut status = self.device.get_status().map_err(|e| {
+    fn set_power(&self, action: &str, power: PowerState) -> Result<(), Error> {
+        self.device
+            .run_command(action, |command| self.set_power_for_command(command, power))
+    }
+
+    fn set_power_for_command(
+        &self,
+        command: &DeviceCommand<'_>,
+        power: PowerState,
+    ) -> Result<(), Error> {
+        let mut status = command.get_status().map_err(|e| {
             warn!("Failed to get status: {e}");
             Error::from(ErrorCode::Busy)
         })?;
@@ -36,7 +45,7 @@ impl OnOffHandler {
                 warn!("State transition failed: {e}");
                 Error::from(ErrorCode::InvalidState)
             })?;
-        self.device.update(status).map_err(|e| {
+        command.update(status).map_err(|e| {
             warn!("Failed to update: {e}");
             Error::from(ErrorCode::Busy)
         })?;
@@ -64,27 +73,26 @@ impl on_off::ClusterHandler for OnOffHandler {
     }
 
     fn handle_off(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
-        debug!("OnOff: off");
-        self.set_power(PowerState::Off)
+        self.set_power("power_off", PowerState::Off)
     }
 
     fn handle_on(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
-        debug!("OnOff: on");
-        self.set_power(PowerState::On)
+        self.set_power("power_on", PowerState::On)
     }
 
     fn handle_toggle(&self, _ctx: impl InvokeContext) -> Result<(), Error> {
-        let status = self.device.get_status().map_err(|e| {
-            warn!("Failed to get status: {e}");
-            Error::from(ErrorCode::Busy)
-        })?;
-        let current = PowerState::from_status(&status).unwrap_or(PowerState::Off);
-        let next = match current {
-            PowerState::On => PowerState::Off,
-            PowerState::Off => PowerState::On,
-        };
-        debug!("OnOff: toggle → {:?}", next);
-        self.set_power(next)
+        self.device.run_command("power_toggle", |command| {
+            let status = command.get_status().map_err(|e| {
+                warn!("Failed to get status: {e}");
+                Error::from(ErrorCode::Busy)
+            })?;
+            let current = PowerState::from_status(&status).unwrap_or(PowerState::Off);
+            let next = match current {
+                PowerState::On => PowerState::Off,
+                PowerState::Off => PowerState::On,
+            };
+            self.set_power_for_command(command, next)
+        })
     }
 
     fn handle_off_with_effect(

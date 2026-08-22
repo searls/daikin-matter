@@ -53,16 +53,31 @@ impl FanControlHandler {
         })
     }
 
-    fn update(&self, status: DaikinStatus) -> Result<(), Error> {
-        self.device.update(status).map_err(|e| {
-            warn!("Failed to update: {e}");
-            Error::from(ErrorCode::Busy)
+    /// Run a device write under the command log, so every state-changing fan
+    /// operation is traceable at `info` level.
+    fn run_write(
+        &self,
+        action: &str,
+        mutate: impl FnOnce(&mut DaikinStatus) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.device.run_command(action, |command| {
+            let mut status = command.get_status().map_err(|e| {
+                warn!("Failed to get status: {e}");
+                Error::from(ErrorCode::Busy)
+            })?;
+            mutate(&mut status)?;
+            command.update(status).map_err(|e| {
+                warn!("Failed to update: {e}");
+                Error::from(ErrorCode::Busy)
+            })?;
+            self.dataver.changed();
+            Ok(())
         })
     }
 }
 
 /// Get the current wind speed for the active HVAC mode.
-fn current_wind_speed(status: &DaikinStatus) -> Option<WindSpeed> {
+pub(crate) fn current_wind_speed(status: &DaikinStatus) -> Option<WindSpeed> {
     let mode = status.mode.get_enum()?;
     match mode {
         Mode::Cooling => status.wind.cooling.speed.get_enum(),
@@ -120,7 +135,10 @@ fn set_err(e: SetValueError) -> Error {
 }
 
 /// Apply wind speed to the current mode's wind settings.
-fn apply_wind_speed(status: &mut DaikinStatus, speed: WindSpeed) -> Result<(), SetValueError> {
+pub(crate) fn apply_wind_speed(
+    status: &mut DaikinStatus,
+    speed: WindSpeed,
+) -> Result<(), SetValueError> {
     let mode = status.mode.get_enum().unwrap_or(Mode::Auto);
     match mode {
         Mode::Cooling => status.wind.cooling.speed.set_value(speed),
@@ -319,18 +337,17 @@ impl fan_control::ClusterHandler for FanControlHandler {
     ) -> Result<(), Error> {
         let speed = match value {
             fan_control::FanModeEnum::Off => {
-                let mut status = self.get_status()?;
-                StateTransition::new()
-                    .power(PowerState::Off)
-                    .apply_to_status(&mut status)
-                    .map_err(|e| {
-                        warn!("State transition failed: {e}");
-                        Error::from(ErrorCode::InvalidState)
-                    })?;
-                debug!("FanControl: fan_mode → Off (power off)");
-                self.update(status)?;
-                self.dataver.changed();
-                return Ok(());
+                return self.run_write("fan_mode_off", |status| {
+                    StateTransition::new()
+                        .power(PowerState::Off)
+                        .apply_to_status(status)
+                        .map_err(|e| {
+                            warn!("State transition failed: {e}");
+                            Error::from(ErrorCode::InvalidState)
+                        })?;
+                    debug!("FanControl: fan_mode → Off (power off)");
+                    Ok(())
+                });
             }
             fan_control::FanModeEnum::Low => WindSpeed::Lev1,
             fan_control::FanModeEnum::Medium => WindSpeed::Lev3,
@@ -338,12 +355,11 @@ impl fan_control::ClusterHandler for FanControlHandler {
             fan_control::FanModeEnum::On => WindSpeed::Lev3,
             fan_control::FanModeEnum::Auto | fan_control::FanModeEnum::Smart => WindSpeed::Auto,
         };
-        let mut status = self.get_status()?;
-        apply_wind_speed(&mut status, speed).map_err(set_err)?;
-        debug!("FanControl: fan_mode → {:?}", value);
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("fan_mode", |status| {
+            apply_wind_speed(status, speed).map_err(set_err)?;
+            debug!("FanControl: fan_mode → {:?}", value);
+            Ok(())
+        })
     }
 
     fn set_percent_setting(
@@ -359,12 +375,11 @@ impl fan_control::ClusterHandler for FanControlHandler {
                 auto: false,
             }),
         };
-        let mut status = self.get_status()?;
-        apply_wind_speed(&mut status, speed).map_err(set_err)?;
-        debug!("FanControl: percent_setting → {:?}", opt);
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("percent_setting", |status| {
+            apply_wind_speed(status, speed).map_err(set_err)?;
+            debug!("FanControl: percent_setting → {:?}", opt);
+            Ok(())
+        })
     }
 
     fn set_speed_setting(&self, _ctx: impl WriteContext, value: Nullable<u8>) -> Result<(), Error> {
@@ -373,12 +388,11 @@ impl fan_control::ClusterHandler for FanControlHandler {
             None => WindSpeed::Auto,
             Some(s) => setting_to_wind_speed(s),
         };
-        let mut status = self.get_status()?;
-        apply_wind_speed(&mut status, speed).map_err(set_err)?;
-        debug!("FanControl: speed_setting → {:?}", opt);
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("speed_setting", |status| {
+            apply_wind_speed(status, speed).map_err(set_err)?;
+            debug!("FanControl: speed_setting → {:?}", opt);
+            Ok(())
+        })
     }
 
     fn set_rock_setting(
@@ -396,12 +410,11 @@ impl fan_control::ClusterHandler for FanControlHandler {
         } else {
             HorizontalDirection::Auto
         };
-        let mut status = self.get_status()?;
-        apply_directions(&mut status, vertical, horizontal).map_err(set_err)?;
-        debug!("FanControl: rock_setting → {:?}", value);
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+        self.run_write("rock_setting", |status| {
+            apply_directions(status, vertical, horizontal).map_err(set_err)?;
+            debug!("FanControl: rock_setting → {:?}", value);
+            Ok(())
+        })
     }
 
     fn set_wind_setting(
@@ -409,44 +422,43 @@ impl fan_control::ClusterHandler for FanControlHandler {
         _ctx: impl WriteContext,
         value: fan_control::WindBitmap,
     ) -> Result<(), Error> {
-        let mut status = self.get_status()?;
-        if value.contains(fan_control::WindBitmap::SLEEP_WIND) {
-            apply_wind_speed(&mut status, WindSpeed::Silent).map_err(set_err)?;
-        }
-        let is_fan_mode = status.mode.get_enum() == Some(Mode::Fan);
-        let sleep = value.contains(fan_control::WindBitmap::SLEEP_WIND);
-        if value.contains(fan_control::WindBitmap::NATURAL_WIND) && !is_fan_mode && !sleep {
-            let (_, horiz) = current_directions(&status);
-            apply_directions(
-                &mut status,
-                VerticalDirection::Nice,
-                horiz.unwrap_or(HorizontalDirection::Auto),
-            )
-            .map_err(set_err)?;
-            apply_wind_speed(&mut status, WindSpeed::Auto).map_err(set_err)?;
-        } else {
-            // Clear Nice direction when NATURAL_WIND is off
-            let (vert, horiz) = current_directions(&status);
-            if vert == Some(VerticalDirection::Nice) {
+        self.run_write("wind_setting", |status| {
+            if value.contains(fan_control::WindBitmap::SLEEP_WIND) {
+                apply_wind_speed(status, WindSpeed::Silent).map_err(set_err)?;
+            }
+            let is_fan_mode = status.mode.get_enum() == Some(Mode::Fan);
+            let sleep = value.contains(fan_control::WindBitmap::SLEEP_WIND);
+            if value.contains(fan_control::WindBitmap::NATURAL_WIND) && !is_fan_mode && !sleep {
+                let (_, horiz) = current_directions(status);
                 apply_directions(
-                    &mut status,
-                    VerticalDirection::Auto,
+                    status,
+                    VerticalDirection::Nice,
                     horiz.unwrap_or(HorizontalDirection::Auto),
                 )
                 .map_err(set_err)?;
+                apply_wind_speed(status, WindSpeed::Auto).map_err(set_err)?;
+            } else {
+                // Clear Nice direction when NATURAL_WIND is off
+                let (vert, horiz) = current_directions(status);
+                if vert == Some(VerticalDirection::Nice) {
+                    apply_directions(
+                        status,
+                        VerticalDirection::Auto,
+                        horiz.unwrap_or(HorizontalDirection::Auto),
+                    )
+                    .map_err(set_err)?;
+                }
             }
-        }
-        if !value.contains(fan_control::WindBitmap::SLEEP_WIND) {
-            // Clear Silent speed when SLEEP_WIND is off
-            let speed = current_wind_speed(&status).unwrap_or(WindSpeed::Auto);
-            if speed == WindSpeed::Silent {
-                apply_wind_speed(&mut status, WindSpeed::Auto).map_err(set_err)?;
+            if !value.contains(fan_control::WindBitmap::SLEEP_WIND) {
+                // Clear Silent speed when SLEEP_WIND is off
+                let speed = current_wind_speed(status).unwrap_or(WindSpeed::Auto);
+                if speed == WindSpeed::Silent {
+                    apply_wind_speed(status, WindSpeed::Auto).map_err(set_err)?;
+                }
             }
-        }
-        debug!("FanControl: wind_setting → {:?}", value);
-        self.update(status)?;
-        self.dataver.changed();
-        Ok(())
+            debug!("FanControl: wind_setting → {:?}", value);
+            Ok(())
+        })
     }
 
     fn handle_step(
